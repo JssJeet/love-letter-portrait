@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A love letter, in many languages</title>
+<meta name="description" content="A portrait written only with “I love you” in many languages.">
+<style>
+  html, body { margin: 0; height: 100%; background: #050307; color: #f6e6ee; font-family: system-ui, sans-serif; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #stage { display: block; cursor: crosshair; touch-action: none; }
+  #ui { position: fixed; left: 12px; top: 12px; display: flex; gap: 8px; z-index: 2; }
+  button, label.btn { background: #24121d; color: #ffd6ea; border: 1px solid #6b3657; border-radius: 8px; padding: 7px 12px; font-size: 13px; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  label.btn:focus-within, button:focus-visible { outline: 2px solid #ffd6ea; }
+  .sr { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+  #caption { position: fixed; left: 0; right: 0; bottom: 6%; text-align: center; font: italic 22px/1.3 Georgia, 'Times New Roman', serif; color: #fff2f8; text-shadow: 0 2px 14px #000, 0 0 3px #000; opacity: 0; pointer-events: none; padding: 0 16px; }
+  #hint { position: fixed; left: 0; right: 0; bottom: 10px; text-align: center; font-size: 12px; opacity: .45; pointer-events: none; transition: opacity .6s; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <label class="btn">📷 Try another photo<input class="sr" id="file" type="file" accept="image/*"></label>
+  <button id="save" disabled>Save PNG</button>
+</div>
+<canvas id="stage" aria-label="Portrait written with the words I love you in many languages"></canvas>
+<div id="caption">…till the letter became you.</div>
+<div id="hint">Touch or move over the portrait — it zooms in and takes its colour</div>
+<script>
+// A portrait written only with "I love you" in many languages. It plays on a loop:
+//   camera zooms out from one "I love you"  →  the words become black & white (the photo)
+//   →  a cursor visits the eyes, lips, nose ring and hair; the spot takes the photo's colour, shines and floats
+//   →  the camera zooms back into "I love you"  →  loop.
+// Touch / move the mouse over it and you take control for a few seconds.
+
+const WORDS = ['I love you', 'মুই তোমাক ভালপাওঁ', 'আমি তোমাকে ভালোবাসি', 'Je t\'aime', 'Te amo', 'Ti amo',
+               'Ich liebe dich', '사랑해', '愛してる', 'Seni seviyorum', 'Eu te amo', 'Я тебя люблю', 'मैं तुमसे प्यार करता हूँ'];
+const DEFAULT_IMAGE = 'portrait.png';
+const DEFAULT_TONE  = 'portrait-tone.png';   // contrast-enhanced B&W copy that decides each word's brightness
+// Where the cursor goes, as fractions of the photo (x, y). Tuned for portrait.png; other photos use the generic set.
+const SPOTS_DEFAULT = { eye: [.49, .485], lips: [.40, .73], ring: [.41, .61], hair: [.64, .22] };
+const SPOTS_GENERIC = { eye: [.57, .40], lips: [.50, .57], ring: [.50, .48], hair: [.70, .15] };
+const BG = '#050307';
+// timeline (ms)
+const T_OUT = 3200, T_HOLD1 = 700, T_SPOT = 2000, N_SPOT = 4, T_HOLD2 = 500, T_IN = 3000, T_HOLD3 = 800;
+const T_SPOTS0 = T_OUT + T_HOLD1, T_SPOTS1 = T_SPOTS0 + T_SPOT * N_SPOT, T_IN0 = T_SPOTS1 + T_HOLD2;
+const CYCLE = T_IN0 + T_IN + T_HOLD3;
+
+const cv = document.getElementById('stage'), ctx = cv.getContext('2d');
+const src = document.createElement('canvas'), sx = src.getContext('2d', { willReadFrequently: true });
+const cache = document.createElement('canvas'), cx2 = cache.getContext('2d');
+const saveBtn = document.getElementById('save'), capEl = document.getElementById('caption'), hintEl = document.getElementById('hint');
+let fontPx = 4, line = 4, hover = 70, lift = 4, W = 0, H = 0, dpr = 1;
+let words = [], zoomWord = null, Z0 = 12, spots = [], currentImg = null, currentTone = null, isDefault = true;
+let t0 = performance.now(), lastInput = -1e9, mx = -999, my = -999, tx = -999, ty = -999, ms = 0;
+
+const ease = (u) => u < .5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+function paint(c, text, x, y, color) {
+  c.fillStyle = color; c.strokeStyle = color; c.lineWidth = fontPx * 0.07;   // slightly bolder ink so tones read as a photo
+  c.strokeText(text, x, y); c.fillText(text, x, y);
+}
+function greyOf(wd) { const g = Math.round(baseGrey(wd)); return `rgb(${g},${g},${g})`; }
+
+function layout(img, tone, isDef) {
+  currentImg = img; currentTone = tone || null; isDefault = isDef;
+  dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const maxH = Math.min(window.innerHeight - 8, 1200), maxW = window.innerWidth - 8;
+  const scale = Math.min(maxH / img.height, maxW / img.width);
+  W = Math.round(img.width * scale); H = Math.round(img.height * scale);
+  cv.width = W * dpr; cv.height = H * dpr; cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  cache.width = W * dpr; cache.height = H * dpr;
+  src.width = W; src.height = H; sx.clearRect(0, 0, W, H); sx.drawImage(img, 0, 0, W, H);
+  const px = sx.getImageData(0, 0, W, H).data;
+  let tpx = null;
+  if (tone) { sx.clearRect(0, 0, W, H); sx.drawImage(tone, 0, 0, W, H); tpx = sx.getImageData(0, 0, W, H).data; }
+  // tiny, dense text so the words blend into a photograph
+  fontPx = Math.max(2.4, H / 240); line = fontPx * 0.98; hover = Math.max(40, H * 0.1); lift = fontPx * 0.7;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.font = `700 ${fontPx}px serif`; ctx.textBaseline = 'middle';
+  // ink compensation: heavy scripts (愛してる, Hindi…) put more ink down than "Te amo"; even it out
+  const gain = {}, inkOf = {}; let inkSum = 0;
+  const oc = document.createElement('canvas'), ox = oc.getContext('2d', { willReadFrequently: true });
+  for (const t of WORDS) {
+    const w = Math.ceil(ctx.measureText(t).width) + 2, h = Math.ceil(line) + 2; oc.width = w; oc.height = h;
+    ox.font = ctx.font; ox.textBaseline = 'middle'; ox.fillStyle = '#fff'; ox.fillText(t, 1, h / 2);
+    const d = ox.getImageData(0, 0, w, h).data; let a = 0; for (let i = 3; i < d.length; i += 4) a += d[i];
+    inkOf[t] = a / 255 / (w * h); inkSum += inkOf[t];
+  }
+  for (const t of WORDS) gain[t] = clamp((inkSum / WORDS.length) / inkOf[t], 0.5, 2.2);
+  words = [];
+  for (let y = line / 2; y < H; y += line) {
+    let x = -Math.random() * fontPx * 4.5;
+    while (x < W) {
+      const text = WORDS[Math.floor(Math.random() * WORDS.length)];
+      const w = ctx.measureText(text).width;
+      const x0 = Math.max(0, Math.floor(x)), x1 = Math.min(W - 1, Math.ceil(x + w));
+      const y0 = Math.max(0, Math.floor(y - line / 2)), y1 = Math.min(H - 1, Math.floor(y + line / 2));
+      let r = 0, g = 0, b = 0, n = 0, tot = 0, tl = 0;
+      for (let yy = y0; yy <= y1; yy++) for (let xx = x0; xx <= x1; xx++) {
+        const i = (yy * W + xx) * 4; tot++;
+        if (px[i + 3] > 128) { r += px[i]; g += px[i + 1]; b += px[i + 2]; n++; if (tpx) tl += tpx[i]; }
+      }
+      if (n / (tot || 1) > 0.4) {
+        r /= n; g /= n; b /= n;
+        words.push({ text, gain: gain[text], x, y, w, r, g, b, lum: tpx ? tl / n / 255 : (0.299 * r + 0.587 * g + 0.114 * b) / 255, seed: Math.random() * 10 });
+      }
+      x += w + fontPx * 0.25;
+    }
+  }
+  if (!tone) {   // plain photos: stretch brightness so faces keep contrast
+    const ls = words.map(w => w.lum).sort((a, b) => a - b);
+    const lo = ls[Math.floor(ls.length * 0.05)] || 0, hi = ls[Math.floor(ls.length * 0.95)] || 1;
+    for (const w of words) w.lum = clamp((w.lum - lo) / ((hi - lo) || 1), 0, 1);
+  }
+  // static black & white layer (drawn once; redrawn per frame as a single image)
+  cx2.setTransform(dpr, 0, 0, dpr, 0, 0); cx2.clearRect(0, 0, W, H); cx2.font = ctx.font; cx2.textBaseline = 'middle';
+  for (const wd of words) paint(cx2, wd.text, wd.x, wd.y, greyOf(wd));
+  // the "I love you" we zoom into: closest to the face
+  let best = Infinity; zoomWord = null;
+  for (const wd of words) if (wd.text === 'I love you') {
+    const d = Math.hypot(wd.x + wd.w / 2 - W * 0.45, wd.y - H * 0.5); if (d < best) { best = d; zoomWord = wd; }
+  }
+  zoomWord = zoomWord || words[Math.floor(words.length / 2)];
+  Z0 = Math.min(45, (W * 0.5) / zoomWord.w);
+  const S = isDef ? SPOTS_DEFAULT : SPOTS_GENERIC;
+  spots = ['eye', 'lips', 'ring', 'hair'].map(k => [S[k][0] * W, S[k][1] * H]);
+  saveBtn.disabled = false; t0 = performance.now();
+}
+
+let lz = 0, ax = 0, ay = 0;
+const LENS_MOUSE = 4.5, LENS_AUTO = 2.6;   // extra magnification while the colour brush is active (mouse/finger: 5.5x, auto-loop: 3.6x)
+let camS = 1;
+function baseGrey(wd) { return Math.min(255, (14 + 241 * Math.pow(wd.lum, 0.55)) * wd.gain); }
+function tint(wd, now, bx, by, st) {   // colour + shine + float for a word near the brush; null if untouched
+  const dx = wd.x + wd.w / 2 - bx, dy = wd.y - by, R2 = hover * hover / Math.pow(camS, 0.75), d2 = dx * dx + dy * dy;
+  if (d2 > R2 * 9) return null;
+  const near = st * Math.exp(-d2 / R2); if (near < 0.01) return null;
+  const gs = baseGrey(wd), k = 1.35 + 0.1 * Math.min(camS, 5);
+  const shine = near * (0.5 + 0.5 * Math.sin(now / 150 - (dx + dy) / 16));      // moving sheen
+  const boost = 1 + 0.2 * shine;
+  const mix = (c) => Math.round(clamp((gs + (Math.min(255, c * k) - gs) * near) * boost + 16 * shine, 0, 255));
+  return { c: `rgb(${mix(wd.r)},${mix(wd.g)},${mix(wd.b)})`, y: wd.y - near * (lift / Math.sqrt(camS)) * Math.sin(now / 400 + wd.seed) };
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!words.length) return;
+  const manual = now - lastInput < 4000;
+  let s = 1, cx = W / 2, cy = H / 2, px_ = -999, py_ = -999, st = 0, cap = 0, zk = 0;
+  if (manual) {
+    if (tx > -900) { mx += (tx - mx) * 0.22; my += (ty - my) * 0.22; }
+    ms += ((tx > -900 ? 1 : 0) - ms) * 0.15; st = ms; if (st > 0.01) { ax = mx; ay = my; }
+    t0 = now - T_SPOTS0;   // resume the loop at the colour part afterwards
+  } else {
+    const T = (now - t0) % CYCLE, zcx = zoomWord.x + zoomWord.w / 2, zcy = zoomWord.y;
+    const zoom = (u) => { s = Math.exp(Math.log(Z0) * (1 - u)); cx = zcx + (W / 2 - zcx) * u; cy = zcy + (H / 2 - zcy) * u; zk = clamp(Math.log(s) / Math.log(Z0) * 1.6, 0, 1); };
+    if (T < T_OUT) zoom(ease(T / T_OUT));
+    else if (T >= T_SPOTS0 && T < T_SPOTS1) {
+      const k = Math.floor((T - T_SPOTS0) / T_SPOT), l = (T - T_SPOTS0) % T_SPOT;
+      const a = spots[Math.max(0, k - 1)], b = spots[k], u = ease(Math.min(1, l / 750));
+      px_ = a[0] + (b[0] - a[0]) * u; py_ = a[1] + (b[1] - a[1]) * u;
+      st = k === 0 ? ease(Math.min(1, l / 500)) : 1;
+      if (k === N_SPOT - 1 && l > T_SPOT - 400) st = 1 - ease((l - (T_SPOT - 400)) / 400);
+      cap = clamp((T - (T_SPOTS0 + 2500)) / 800, 0, 1);
+    } else if (T >= T_SPOTS1 && T < T_IN0) { px_ = spots[N_SPOT - 1][0]; py_ = spots[N_SPOT - 1][1]; st = 0; cap = 1; }
+    else if (T >= T_IN0 && T < T_IN0 + T_IN) { zoom(1 - ease((T - T_IN0) / T_IN)); cap = 1 - clamp((T - T_IN0) / 700, 0, 1); }
+    else if (T >= T_IN0 + T_IN) zoom(0);
+    if (st > 0.01) { ax = px_; ay = py_; }
+  }
+  // magnifier: while the brush is active the picture zooms in around it so the colour can be seen
+  lz += ((st > 0.01 ? st * (manual ? LENS_MOUSE : LENS_AUTO) : 0) - lz) * 0.09;
+  if (lz > 0.003 && s === 1) {
+    s = 1 + lz;
+    cx = clamp(ax - (ax - W / 2) / s, W / (2 * s), W - W / (2 * s));
+    cy = clamp(ay - (ay - H / 2) / s, H / (2 * s), H - H / (2 * s));
+  }
+  camS = s;
+  // where the brush is, in picture coordinates
+  const bx = manual ? cx + (mx - W / 2) / s : px_, by = manual ? cy + (my - H / 2) / s : py_;
+  capEl.style.opacity = cap.toFixed(3);
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.fillStyle = BG; ctx.fillRect(0, 0, W, H);
+  ctx.font = `700 ${fontPx}px serif`; ctx.textBaseline = 'middle';
+  ctx.save(); ctx.translate(W / 2, H / 2); ctx.scale(s, s); ctx.translate(-cx, -cy);
+  if (s > 1.12) {   // zoomed in: draw only the visible words, as sharp vector text
+    const vx0 = cx - W / 2 / s - 20, vx1 = cx + W / 2 / s + 20, vy0 = cy - H / 2 / s - 10, vy1 = cy + H / 2 / s + 10;
+    for (const wd of words) {
+      if (wd.x > vx1 || wd.x + wd.w < vx0 || wd.y < vy0 || wd.y > vy1) continue;
+      if (zk > 0.01 && wd === zoomWord) { paint(ctx, wd.text, wd.x, wd.y, `rgb(255,${Math.round(150 + 105 * (1 - zk))},${Math.round(196 + 59 * (1 - zk))})`); continue; }
+      const e = st > 0.01 ? tint(wd, now, bx, by, st) : null;
+      if (e) paint(ctx, wd.text, wd.x, e.y, e.c); else paint(ctx, wd.text, wd.x, wd.y, greyOf(wd));
+    }
+  } else {
+    ctx.drawImage(cache, 0, 0, W, H);
+    if (st > 0.01) for (const wd of words) {
+      const e = tint(wd, now, bx, by, st); if (!e) continue;
+      ctx.fillStyle = BG; ctx.fillRect(wd.x - 1, wd.y - line / 2, wd.w + 2, line);   // cover the grey word underneath
+      paint(ctx, wd.text, wd.x, e.y, e.c);
+    }
+  }
+  ctx.restore();
+}
+
+function load(url) { return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; }); }
+async function loadDefault() { const img = await load(DEFAULT_IMAGE); let tone = null; try { tone = await load(DEFAULT_TONE); } catch (e) {} layout(img, tone, true); }
+async function loadFile(f) { const u = URL.createObjectURL(f); try { layout(await load(u), null, false); } finally { URL.revokeObjectURL(u); } }
+document.getElementById('file').onchange = (e) => { const f = e.target.files[0]; if (f) loadFile(f); };
+function point(e) { if (mx < -900) { mx = e.clientX - cv.getBoundingClientRect().left; my = e.clientY - cv.getBoundingClientRect().top; } const r = cv.getBoundingClientRect(); tx = e.clientX - r.left; ty = e.clientY - r.top; lastInput = performance.now(); hintEl.style.opacity = 0; }
+cv.addEventListener('pointermove', point);
+cv.addEventListener('pointerdown', (e) => { point(e); mx = tx; my = ty; });
+cv.addEventListener('pointerleave', () => { tx = ty = -999; });
+saveBtn.onclick = () => { const a = document.createElement('a'); a.download = 'love-letter-portrait.png'; a.href = cv.toDataURL(); a.click(); };
+let rt; window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => currentImg && layout(currentImg, currentTone, isDefault), 250); });
+loadDefault(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
